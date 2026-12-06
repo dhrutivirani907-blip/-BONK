@@ -8,15 +8,25 @@ const crypto = require("crypto");
 const path = require("path");
 
 const app = express();
-const PORT = Number(process.env.PORT || 3000);
+const PORT_VALUE = Number(process.env.PORT);
+const PORT = Number.isInteger(PORT_VALUE) && PORT_VALUE > 0 ? PORT_VALUE : 3000;
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
 const DATABASE_URL = process.env.DATABASE_URL || "";
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
 const ADMIN_TELEGRAM_ID = String(process.env.ADMIN_TELEGRAM_ID || "");
 const BOT_USERNAME = (process.env.BOT_USERNAME || "BonkRewardHubBot").replace(/^@/, "");
 const SUPPORT_USERNAME = (process.env.SUPPORT_USERNAME || "BonkersHub").replace(/^@/, "");
-const PAYMENT_CHANNEL_ID = process.env.PAYMENT_CHANNEL_ID || "@BONKPAYMET";
-const ADS_URL = process.env.ADS_URL || "https://uplcm.com/4/12435345";
+const PAYMENT_CHANNEL_RAW = String(process.env.PAYMENT_CHANNEL_ID || "@BONKPAYMET").trim();
+const PAYMENT_CHANNEL_ID = PAYMENT_CHANNEL_RAW.replace(/^https?:\/\/(?:www\.)?t\.me\//i, "").replace(/\/$/, "").replace(/^@?/, "@");
+const ADS_URL_RAW = String(process.env.ADS_URL || "https://uplcm.com/4/12435345").trim().replace(/^(["'])(.*)\1$/, "$2");
+let ADS_URL;
+try {
+  const parsedAdsUrl = new URL(ADS_URL_RAW);
+  if (parsedAdsUrl.protocol !== "https:") throw new Error("ADS_URL must use HTTPS.");
+  ADS_URL = parsedAdsUrl.href;
+} catch (error) {
+  throw new Error(`Invalid ADS_URL environment variable: ${error.message}`);
+}
 const WEBAPP_URL = process.env.WEBAPP_URL || "";
 const BONK_CONTRACT = process.env.BONK_CONTRACT || "";
 const AD_WAIT_SECONDS = Math.max(15, Number(process.env.AD_WAIT_SECONDS || 15));
@@ -325,13 +335,13 @@ app.post("/api/admin/withdrawals/:id/status", adminAuth, async (req, res) => {
     await client.query("UPDATE withdrawals SET status=$2,updated_at=NOW() WHERE id=$1", [id, status]);
     await client.query("COMMIT");
     if (status === "COMPLETED" && w.status !== "COMPLETED") {
-      const message = `🎉 <b>WITHDRAWAL PAYMENT DETAILS</b> 🎉\n\n🆔 <b>User ID:</b> ${w.user_code}\n\n💰 <b>Amount:</b> ${Number(w.amount).toLocaleString("en-US")} BONK\n\n📍 <b>Withdrawal Address:</b> <code>${w.address}</code>\n\n🤖 <b>Bot:</b> @${BOT_USERNAME}\n\n💸 <b>Payment Status:</b> Successfully Paid\n\n🎊 Congratulations! Your withdrawal has been successfully processed. Thank you for using our app! ❤️`;
+      const message = `<b>WITHDRAWAL PAYMENT DETAILS</b>\n\n<b>User ID:</b> ${w.user_code}\n\n<b>Amount:</b> ${Number(w.amount).toLocaleString("en-US")} BONK\n\n<b>Withdrawal Address:</b> <code>${w.address}</code>\n\n<b>Bot:</b> @${BOT_USERNAME}\n\n<b>Payment Status:</b> Successfully Paid\n\nCongratulations! Your withdrawal has been successfully processed. Thank you for using our app!`;
       try { await botSendMessage(PAYMENT_CHANNEL_ID, message); }
       catch (e) { console.error("Payment channel notification failed:", e.message); }
-      try { await botSendMessage(w.telegram_id, `🎉 Your withdrawal of ${Number(w.amount).toLocaleString("en-US")} BONK has been marked as COMPLETED. ❤️`); } catch {}
+      try { await botSendMessage(w.telegram_id, `Your withdrawal of ${Number(w.amount).toLocaleString("en-US")} BONK has been marked as COMPLETED.`); } catch {}
     }
     if (status === "REJECTED" && w.status !== "REJECTED") {
-      try { await botSendMessage(w.telegram_id, `❌ Your withdrawal request #${id} was rejected. ${Number(w.amount).toLocaleString("en-US")} BONK has been refunded to your balance.`); } catch {}
+      try { await botSendMessage(w.telegram_id, `Your withdrawal request #${id} was rejected. ${Number(w.amount).toLocaleString("en-US")} BONK has been refunded to your balance.`); } catch {}
     }
     res.json({ ok: true });
   } catch (e) {
