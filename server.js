@@ -1,0 +1,389 @@
+require("dotenv").config();
+
+const express = require("express");
+const helmet = require("helmet");
+const rateLimit = require("express-rate-limit");
+const { Pool } = require("pg");
+const crypto = require("crypto");
+const path = require("path");
+
+const app = express();
+const PORT = Number(process.env.PORT || 3000);
+const BOT_TOKEN = process.env.BOT_TOKEN || "";
+const DATABASE_URL = process.env.DATABASE_URL || "";
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
+const ADMIN_TELEGRAM_ID = String(process.env.ADMIN_TELEGRAM_ID || "");
+const BOT_USERNAME = (process.env.BOT_USERNAME || "BonkRewardHubBot").replace(/^@/, "");
+const SUPPORT_USERNAME = (process.env.SUPPORT_USERNAME || "BonkersHub").replace(/^@/, "");
+const PAYMENT_CHANNEL_ID = process.env.PAYMENT_CHANNEL_ID || "@BONKPAYMET";
+const ADS_URL = process.env.ADS_URL || "https://uplcm.com/4/12435345";
+const WEBAPP_URL = process.env.WEBAPP_URL || "";
+const BONK_CONTRACT = process.env.BONK_CONTRACT || "";
+const AD_WAIT_SECONDS = Math.max(15, Number(process.env.AD_WAIT_SECONDS || 15));
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  ssl: process.env.PGSSLMODE === "disable" ? false : { rejectUnauthorized: false }
+});
+
+app.use(helmet({ contentSecurityPolicy: false }));
+app.use(express.json({ limit: "1mb" }));
+app.use(express.static(path.join(__dirname), { index: false }));
+app.use("/api/", rateLimit({ windowMs: 60 * 1000, limit: 100, standardHeaders: true, legacyHeaders: false }));
+
+const adminSessions = new Map();
+
+function randomCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let out = "";
+  for (let i = 0; i < 12; i++) out += chars[crypto.randomInt(chars.length)];
+  return "BC" + out;
+}
+function safeEqual(a, b) {
+  const aa = Buffer.from(String(a || ""));
+  const bb = Buffer.from(String(b || ""));
+  return aa.length === bb.length && crypto.timingSafeEqual(aa, bb);
+}
+function validateTelegramInitData(initData) {
+  if (!BOT_TOKEN || !initData) return null;
+  const params = new URLSearchParams(initData);
+  const hash = params.get("hash");
+  if (!hash) return null;
+  params.delete("hash");
+  const authDate = Number(params.get("auth_date") || 0);
+  if (!authDate || Math.abs(Date.now() / 1000 - authDate) > 86400) return null;
+  const dataCheckString = [...params.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+  const secretKey = crypto.createHmac("sha256", "WebAppData").update(BOT_TOKEN).digest();
+  const calculated = crypto.createHmac("sha256", secretKey).update(dataCheckString).digest("hex");
+  if (!safeEqual(calculated, hash)) return null;
+  try {
+    return {
+      user: JSON.parse(params.get("user") || "null"),
+      startParam: params.get("start_param") || ""
+    };
+  } catch {
+    return null;
+  }
+}
+async function telegramAuth(req, res, next) {
+  const initData = req.headers["x-telegram-init-data"] || req.body?.initData;
+  const valid = validateTelegramInitData(initData);
+  if (!valid?.user?.id) return res.status(401).json({ error: "Open this app inside Telegram to continue." });
+  req.tgUser = valid.user;
+  req.startParam = valid.startParam;
+  next();
+}
+function adminAuth(req, res, next) {
+  const token = req.headers["x-admin-token"];
+  if (!token || !adminSessions.has(token)) return res.status(401).json({ error: "Admin login required." });
+  req.admin = true;
+  next();
+}
+async function botSendMessage(chat_id, text, extra = {}) {
+  if (!BOT_TOKEN) throw new Error("BOT_TOKEN is not configured");
+  const response = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id, text, parse_mode: "HTML", ...extra })
+  });
+  const data = await response.json();
+  if (!data.ok) throw new Error(data.description || "Telegram sendMessage failed");
+  return data;
+}
+async function initDb() {
+  if (!DATABASE_URL) throw new Error("DATABASE_URL is missing");
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id BIGSERIAL PRIMARY KEY,
+      telegram_id BIGINT UNIQUE NOT NULL,
+      username TEXT,
+      first_name TEXT,
+      user_code TEXT UNIQUE NOT NULL,
+      balance BIGINT NOT NULL DEFAULT 0,
+      total_ads INTEGER NOT NULL DEFAULT 0,
+      total_earned BIGINT NOT NULL DEFAULT 0,
+      referral_count INTEGER NOT NULL DEFAULT 0,
+      referral_earned BIGINT NOT NULL DEFAULT 0,
+      referred_by BIGINT REFERENCES users(telegram_id),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS ad_sessions (
+      id UUID PRIMARY KEY,
+      telegram_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+      started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      claimed_at TIMESTAMPTZ
+    );
+    CREATE TABLE IF NOT EXISTS tasks (
+      id BIGSERIAL PRIMARY KEY,
+      title TEXT NOT NULL,
+      url TEXT NOT NULL,
+      reward BIGINT NOT NULL DEFAULT 500,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS task_claims (
+      id BIGSERIAL PRIMARY KEY,
+      task_id BIGINT NOT NULL REFERENCES tasks(id),
+      telegram_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+      claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE(task_id, telegram_id)
+    );
+    CREATE TABLE IF NOT EXISTS withdrawals (
+      id BIGSERIAL PRIMARY KEY,
+      telegram_id BIGINT NOT NULL REFERENCES users(telegram_id),
+      user_code TEXT NOT NULL,
+      address TEXT NOT NULL,
+      amount BIGINT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','COMPLETED','REJECTED')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+}
+async function getOrCreateUser(tg, startParam) {
+  const telegramId = String(tg.id);
+  const existing = await pool.query("SELECT * FROM users WHERE telegram_id=$1", [telegramId]);
+  if (existing.rowCount) {
+    await pool.query("UPDATE users SET username=$2, first_name=$3 WHERE telegram_id=$1", [telegramId, tg.username || null, tg.first_name || null]);
+    return (await pool.query("SELECT * FROM users WHERE telegram_id=$1", [telegramId])).rows[0];
+  }
+  let referrer = null;
+  const match = /^ref_(\d+)$/.exec(startParam || "");
+  if (match && match[1] !== telegramId) {
+    const ref = await pool.query("SELECT telegram_id FROM users WHERE telegram_id=$1", [match[1]]);
+    if (ref.rowCount) referrer = ref.rows[0].telegram_id;
+  }
+  let user;
+  for (let tries = 0; tries < 5; tries++) {
+    try {
+      const code = randomCode();
+      const result = await pool.query(
+        `INSERT INTO users (telegram_id,username,first_name,user_code,referred_by)
+         VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+        [telegramId, tg.username || null, tg.first_name || null, code, referrer]
+      );
+      user = result.rows[0];
+      break;
+    } catch (e) {
+      if (e.code !== "23505" || tries === 4) throw e;
+    }
+  }
+  if (referrer && user) {
+    await pool.query(
+      "UPDATE users SET balance=balance+1000,total_earned=total_earned+1000,referral_count=referral_count+1,referral_earned=referral_earned+1000 WHERE telegram_id=$1",
+      [referrer]
+    );
+  }
+  return user;
+}
+function userView(u) {
+  return {
+    userId: u.user_code,
+    balance: Number(u.balance),
+    totalAds: Number(u.total_ads),
+    totalEarned: Number(u.total_earned),
+    referralCount: Number(u.referral_count),
+    referralEarned: Number(u.referral_earned),
+    support: `https://t.me/${SUPPORT_USERNAME}`,
+    botUsername: BOT_USERNAME,
+    adWaitSeconds: AD_WAIT_SECONDS
+  };
+}
+
+app.get("/", (req, res) => res.sendFile(path.join(__dirname, "index.html")));
+app.get("/admin", (req, res) => res.sendFile(path.join(__dirname, "index.html")));
+app.get("/health", (req, res) => res.json({ ok: true }));
+
+app.post("/api/auth", telegramAuth, async (req, res) => {
+  try {
+    const user = await getOrCreateUser(req.tgUser, req.startParam);
+    res.json({ user: userView(user), tasks: (await pool.query("SELECT id,title,url,reward FROM tasks WHERE active=true ORDER BY id DESC")).rows });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Could not load account." });
+  }
+});
+
+app.get("/api/me", telegramAuth, async (req, res) => {
+  const q = await pool.query("SELECT * FROM users WHERE telegram_id=$1", [String(req.tgUser.id)]);
+  if (!q.rowCount) return res.status(404).json({ error: "Account not found. Reopen the app." });
+  const tasks = await pool.query(
+    `SELECT t.id,t.title,t.url,t.reward, (tc.id IS NOT NULL) AS claimed
+     FROM tasks t LEFT JOIN task_claims tc ON tc.task_id=t.id AND tc.telegram_id=$1
+     WHERE t.active=true ORDER BY t.id DESC`, [String(req.tgUser.id)]
+  );
+  const withdrawals = await pool.query("SELECT id,address,amount,status,created_at FROM withdrawals WHERE telegram_id=$1 ORDER BY id DESC LIMIT 20", [String(req.tgUser.id)]);
+  res.json({ user: userView(q.rows[0]), tasks: tasks.rows, withdrawals: withdrawals.rows });
+});
+
+app.post("/api/ads/start", telegramAuth, async (req, res) => {
+  const sessionId = crypto.randomUUID();
+  await pool.query("INSERT INTO ad_sessions(id,telegram_id) VALUES($1,$2)", [sessionId, String(req.tgUser.id)]);
+  res.json({ sessionId, url: ADS_URL, waitSeconds: AD_WAIT_SECONDS });
+});
+app.post("/api/ads/claim", telegramAuth, async (req, res) => {
+  const sessionId = String(req.body.sessionId || "");
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const s = await client.query("SELECT * FROM ad_sessions WHERE id=$1 AND telegram_id=$2 FOR UPDATE", [sessionId, String(req.tgUser.id)]);
+    if (!s.rowCount) throw new Error("Invalid ad session.");
+    if (s.rows[0].claimed_at) throw new Error("This ad reward has already been claimed.");
+    const elapsed = (Date.now() - new Date(s.rows[0].started_at).getTime()) / 1000;
+    if (elapsed < AD_WAIT_SECONDS) throw new Error(`Please watch the ad for at least ${AD_WAIT_SECONDS} seconds.`);
+    await client.query("UPDATE ad_sessions SET claimed_at=NOW() WHERE id=$1", [sessionId]);
+    await client.query("UPDATE users SET balance=balance+120,total_ads=total_ads+1,total_earned=total_earned+120 WHERE telegram_id=$1", [String(req.tgUser.id)]);
+    const u = await client.query("SELECT * FROM users WHERE telegram_id=$1", [String(req.tgUser.id)]);
+    await client.query("COMMIT");
+    res.json({ ok: true, reward: 120, user: userView(u.rows[0]) });
+  } catch (e) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ error: e.message || "Could not claim reward." });
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/tasks/:id/claim", telegramAuth, async (req, res) => {
+  const taskId = Number(req.params.id);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const task = await client.query("SELECT * FROM tasks WHERE id=$1 AND active=true", [taskId]);
+    if (!task.rowCount) throw new Error("Task is unavailable.");
+    await client.query("INSERT INTO task_claims(task_id,telegram_id) VALUES($1,$2)", [taskId, String(req.tgUser.id)]);
+    await client.query("UPDATE users SET balance=balance+$2,total_earned=total_earned+$2 WHERE telegram_id=$1", [String(req.tgUser.id), task.rows[0].reward]);
+    const u = await client.query("SELECT * FROM users WHERE telegram_id=$1", [String(req.tgUser.id)]);
+    await client.query("COMMIT");
+    res.json({ ok: true, reward: Number(task.rows[0].reward), user: userView(u.rows[0]) });
+  } catch (e) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ error: e.code === "23505" ? "You have already claimed this task." : e.message });
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/withdrawals", telegramAuth, async (req, res) => {
+  const address = String(req.body.address || "").trim();
+  const amount = Math.floor(Number(req.body.amount));
+  if (!/^0x[a-fA-F0-9]{40}$/.test(address)) return res.status(400).json({ error: "Enter a valid BEP20 wallet address (0x + 40 characters)." });
+  if (!Number.isSafeInteger(amount) || amount < 5000) return res.status(400).json({ error: "Minimum withdrawal is 5,000 BONK." });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const u = await client.query("SELECT * FROM users WHERE telegram_id=$1 FOR UPDATE", [String(req.tgUser.id)]);
+    if (!u.rowCount || Number(u.rows[0].balance) < amount) throw new Error("Insufficient BONK balance.");
+    await client.query("UPDATE users SET balance=balance-$2 WHERE telegram_id=$1", [String(req.tgUser.id), amount]);
+    await client.query("INSERT INTO withdrawals(telegram_id,user_code,address,amount) VALUES($1,$2,$3,$4)", [String(req.tgUser.id), u.rows[0].user_code, address, amount]);
+    await client.query("COMMIT");
+    res.json({ ok: true, message: "Withdrawal request submitted. Status: PENDING." });
+  } catch (e) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ error: e.message });
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/admin/login", async (req, res) => {
+  if (!ADMIN_PASSWORD) return res.status(503).json({ error: "ADMIN_PASSWORD is not configured." });
+  if (!safeEqual(req.body.password, ADMIN_PASSWORD)) return res.status(401).json({ error: "Incorrect admin password." });
+  const token = crypto.randomBytes(32).toString("hex");
+  adminSessions.set(token, Date.now());
+  res.json({ token });
+});
+app.get("/api/admin/stats", adminAuth, async (req, res) => {
+  const [users, ads, paid, pending, rejected] = await Promise.all([
+    pool.query("SELECT COUNT(*)::int AS count FROM users"),
+    pool.query("SELECT COALESCE(SUM(total_ads),0)::bigint AS count FROM users"),
+    pool.query("SELECT COALESCE(SUM(amount),0)::bigint AS amount FROM withdrawals WHERE status='COMPLETED'"),
+    pool.query("SELECT COUNT(*)::int AS count FROM withdrawals WHERE status='PENDING'"),
+    pool.query("SELECT COUNT(*)::int AS count FROM withdrawals WHERE status='REJECTED'")
+  ]);
+  const requests = await pool.query("SELECT id,user_code,telegram_id,address,amount,status,created_at FROM withdrawals ORDER BY id DESC LIMIT 200");
+  res.json({ users: users.rows[0].count, ads: Number(ads.rows[0].count), paid: Number(paid.rows[0].amount), pending: pending.rows[0].count, rejected: rejected.rows[0].count, requests: requests.rows });
+});
+app.post("/api/admin/withdrawals/:id/status", adminAuth, async (req, res) => {
+  const id = Number(req.params.id);
+  const status = String(req.body.status || "").toUpperCase();
+  if (!["PENDING", "COMPLETED", "REJECTED"].includes(status)) return res.status(400).json({ error: "Invalid status." });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const q = await client.query("SELECT * FROM withdrawals WHERE id=$1 FOR UPDATE", [id]);
+    if (!q.rowCount) throw new Error("Withdrawal not found.");
+    const w = q.rows[0];
+    if (w.status === "REJECTED" && status !== "REJECTED") {
+      await client.query("UPDATE users SET balance=balance-$2 WHERE telegram_id=$1", [w.telegram_id, w.amount]);
+    }
+    if (w.status !== "REJECTED" && status === "REJECTED") {
+      await client.query("UPDATE users SET balance=balance+$2 WHERE telegram_id=$1", [w.telegram_id, w.amount]);
+    }
+    await client.query("UPDATE withdrawals SET status=$2,updated_at=NOW() WHERE id=$1", [id, status]);
+    await client.query("COMMIT");
+    if (status === "COMPLETED" && w.status !== "COMPLETED") {
+      const message = `🎉 <b>WITHDRAWAL PAYMENT DETAILS</b> 🎉\n\n🆔 <b>User ID:</b> ${w.user_code}\n\n💰 <b>Amount:</b> ${Number(w.amount).toLocaleString("en-US")} BONK\n\n📍 <b>Withdrawal Address:</b> <code>${w.address}</code>\n\n🤖 <b>Bot:</b> @${BOT_USERNAME}\n\n💸 <b>Payment Status:</b> Successfully Paid\n\n🎊 Congratulations! Your withdrawal has been successfully processed. Thank you for using our app! ❤️`;
+      try { await botSendMessage(PAYMENT_CHANNEL_ID, message); }
+      catch (e) { console.error("Payment channel notification failed:", e.message); }
+      try { await botSendMessage(w.telegram_id, `🎉 Your withdrawal of ${Number(w.amount).toLocaleString("en-US")} BONK has been marked as COMPLETED. ❤️`); } catch {}
+    }
+    if (status === "REJECTED" && w.status !== "REJECTED") {
+      try { await botSendMessage(w.telegram_id, `❌ Your withdrawal request #${id} was rejected. ${Number(w.amount).toLocaleString("en-US")} BONK has been refunded to your balance.`); } catch {}
+    }
+    res.json({ ok: true });
+  } catch (e) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ error: e.message });
+  } finally { client.release(); }
+});
+app.post("/api/admin/tasks", adminAuth, async (req, res) => {
+  const title = String(req.body.title || "").trim();
+  const url = String(req.body.url || "").trim();
+  const reward = Math.floor(Number(req.body.reward || 500));
+  if (!title || !/^https:\/\/t\.me\//i.test(url) || !Number.isSafeInteger(reward) || reward < 1) {
+    return res.status(400).json({ error: "Enter a task name, valid https://t.me/ link, and positive reward." });
+  }
+  const q = await pool.query("INSERT INTO tasks(title,url,reward) VALUES($1,$2,$3) RETURNING *", [title, url, reward]);
+  res.json({ ok: true, task: q.rows[0] });
+});
+app.post("/api/admin/tasks/:id/toggle", adminAuth, async (req, res) => {
+  const q = await pool.query("UPDATE tasks SET active=NOT active WHERE id=$1 RETURNING active", [Number(req.params.id)]);
+  if (!q.rowCount) return res.status(404).json({ error: "Task not found." });
+  res.json({ ok: true, active: q.rows[0].active });
+});
+app.post("/api/admin/reset", adminAuth, async (req, res) => {
+  const code = String(req.body.userId || "").trim().toUpperCase();
+  const q = await pool.query(
+    `UPDATE users SET balance=0,total_ads=0,total_earned=0,referral_count=0,referral_earned=0 WHERE user_code=$1 RETURNING telegram_id,user_code`,
+    [code]
+  );
+  if (!q.rowCount) return res.status(404).json({ error: "User ID not found." });
+  res.json({ ok: true, message: `Account ${code} stats and balance reset to zero.` });
+});
+app.post("/api/admin/broadcast", adminAuth, async (req, res) => {
+  const message = String(req.body.message || "").trim();
+  if (!message || message.length > 3500) return res.status(400).json({ error: "Enter a message (maximum 3,500 characters)." });
+  const users = await pool.query("SELECT telegram_id FROM users");
+  let sent = 0, failed = 0;
+  for (const u of users.rows) {
+    try { await botSendMessage(u.telegram_id, message); sent++; }
+    catch { failed++; }
+    await new Promise(r => setTimeout(r, 35));
+  }
+  res.json({ ok: true, sent, failed });
+});
+
+app.get("/api/config", (req, res) => res.json({
+  botUsername: BOT_USERNAME, supportUsername: SUPPORT_USERNAME,
+  webappUrl: WEBAPP_URL, adWaitSeconds: AD_WAIT_SECONDS
+}));
+
+initDb().then(() => {
+  app.listen(PORT, () => console.log(`BONK app running on port ${PORT}`));
+}).catch(err => {
+  console.error("Startup failed:", err);
+  process.exit(1);
+});
