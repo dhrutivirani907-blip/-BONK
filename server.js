@@ -35,6 +35,22 @@ const pool = new Pool({
   ssl: process.env.PGSSLMODE === "disable" ? false : { rejectUnauthorized: false }
 });
 
+const allowedOrigins = new Set([
+  "https://dhrutivirani907-blip.github.io",
+  "https://bonk-n28u.onrender.com"
+]);
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (!origin || allowedOrigins.has(origin)) {
+    if (origin) res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Telegram-Init-Data, X-Admin-Token");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Max-Age", "86400");
+  }
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+  next();
+});
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: "1mb" }));
 app.use(express.static(path.join(__dirname), { index: false }));
@@ -198,6 +214,7 @@ function userView(u) {
     referralEarned: Number(u.referral_earned),
     support: `https://t.me/${SUPPORT_USERNAME}`,
     botUsername: BOT_USERNAME,
+    referralLink: `https://t.me/${BOT_USERNAME}?startapp=ref_${u.telegram_id}`,
     adWaitSeconds: AD_WAIT_SECONDS
   };
 }
@@ -390,6 +407,12 @@ app.get("/api/config", (req, res) => res.json({
   botUsername: BOT_USERNAME, supportUsername: SUPPORT_USERNAME,
   webappUrl: WEBAPP_URL, adWaitSeconds: AD_WAIT_SECONDS
 }));
+app.use("/api", (req, res) => res.status(404).json({ error: "API endpoint not found." }));
+app.use((err, req, res, next) => {
+  console.error("Request error:", err);
+  if (res.headersSent) return next(err);
+  res.status(err.status || 500).json({ error: "The server could not process this request. Please try again." });
+});
 
 initDb().then(() => {
   app.listen(PORT, () => console.log(`BONK app running on port ${PORT}`));
