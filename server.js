@@ -98,7 +98,11 @@ async function telegramAuth(req, res, next) {
   const valid = validateTelegramInitData(initData);
   if (!valid?.user?.id) return res.status(401).json({ error: "Open this app inside Telegram to continue." });
   req.tgUser = valid.user;
-  req.startParam = valid.startParam;
+  // Telegram's signed initData start_param is preferred. The WebApp SDK fallback
+  // supports Telegram clients that expose it through initDataUnsafe only; it can
+  // only attribute a real, Telegram-authenticated new account and cannot mint users.
+  const bodyStartParam = String(req.body?.startParam || "").trim();
+  req.startParam = valid.startParam || (/^ref_\d{1,20}$/.test(bodyStartParam) ? bodyStartParam : "");
   next();
 }
 function adminAuth(req, res, next) {
@@ -170,39 +174,88 @@ async function initDb() {
 }
 async function getOrCreateUser(tg, startParam) {
   const telegramId = String(tg.id);
-  const existing = await pool.query("SELECT * FROM users WHERE telegram_id=$1", [telegramId]);
-  if (existing.rowCount) {
-    await pool.query("UPDATE users SET username=$2, first_name=$3 WHERE telegram_id=$1", [telegramId, tg.username || null, tg.first_name || null]);
-    return (await pool.query("SELECT * FROM users WHERE telegram_id=$1", [telegramId])).rows[0];
-  }
-  let referrer = null;
-  const match = /^ref_(\d+)$/.exec(startParam || "");
-  if (match && match[1] !== telegramId) {
-    const ref = await pool.query("SELECT telegram_id FROM users WHERE telegram_id=$1", [match[1]]);
-    if (ref.rowCount) referrer = ref.rows[0].telegram_id;
-  }
-  let user;
-  for (let tries = 0; tries < 5; tries++) {
-    try {
-      const code = randomCode();
-      const result = await pool.query(
-        `INSERT INTO users (telegram_id,username,first_name,user_code,referred_by)
-         VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-        [telegramId, tg.username || null, tg.first_name || null, code, referrer]
-      );
-      user = result.rows[0];
-      break;
-    } catch (e) {
-      if (e.code !== "23505" || tries === 4) throw e;
-    }
-  }
-  if (referrer && user) {
-    await pool.query(
-      "UPDATE users SET balance=balance+1000,total_earned=total_earned+1000,referral_count=referral_count+1,referral_earned=referral_earned+1000 WHERE telegram_id=$1",
-      [referrer]
+  const cleanStartParam = String(startParam || "").trim();
+  const match = /^ref_(\d{1,20})$/.exec(cleanStartParam);
+  const requestedReferrer = match && match[1] !== telegramId ? match[1] : null;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    // Existing Telegram accounts are never counted or rewarded again.
+    const existing = await client.query(
+      "SELECT * FROM users WHERE telegram_id=$1 FOR UPDATE",
+      [telegramId]
     );
+    if (existing.rowCount) {
+      await client.query(
+        "UPDATE users SET username=$2, first_name=$3 WHERE telegram_id=$1",
+        [telegramId, tg.username || null, tg.first_name || null]
+      );
+      const refreshed = await client.query("SELECT * FROM users WHERE telegram_id=$1", [telegramId]);
+      await client.query("COMMIT");
+      return refreshed.rows[0];
+    }
+
+    let referrer = null;
+    if (requestedReferrer) {
+      const ref = await client.query(
+        "SELECT telegram_id FROM users WHERE telegram_id=$1 FOR UPDATE",
+        [requestedReferrer]
+      );
+      if (ref.rowCount) referrer = ref.rows[0].telegram_id;
+    }
+
+    let user = null;
+    let createdNewUser = false;
+    for (let tries = 0; tries < 5; tries++) {
+      const code = randomCode();
+      try {
+        const inserted = await client.query(
+          `INSERT INTO users (telegram_id,username,first_name,user_code,referred_by)
+           VALUES ($1,$2,$3,$4,$5)
+           ON CONFLICT (telegram_id) DO NOTHING
+           RETURNING *`,
+          [telegramId, tg.username || null, tg.first_name || null, code, referrer]
+        );
+        if (inserted.rowCount) {
+          user = inserted.rows[0];
+          createdNewUser = true;
+          break;
+        }
+        // Another simultaneous auth request created this same Telegram user.
+        const concurrent = await client.query("SELECT * FROM users WHERE telegram_id=$1", [telegramId]);
+        if (concurrent.rowCount) {
+          user = concurrent.rows[0];
+          break;
+        }
+      } catch (e) {
+        if (e.code !== "23505" || tries === 4) throw e;
+      }
+    }
+    if (!user) throw new Error("Could not create your account. Please reopen the app.");
+
+    // Only the request that actually inserted a brand-new user can award a referral.
+    // This update is in the same transaction as the insert, preventing duplicate rewards.
+    if (createdNewUser && referrer && user.referred_by) {
+      await client.query(
+        `UPDATE users
+         SET balance=balance+1000,
+             total_earned=total_earned+1000,
+             referral_count=referral_count+1,
+             referral_earned=referral_earned+1000
+         WHERE telegram_id=$1`,
+        [referrer]
+      );
+    }
+
+    await client.query("COMMIT");
+    return user;
+  } catch (e) {
+    await client.query("ROLLBACK");
+    throw e;
+  } finally {
+    client.release();
   }
-  return user;
 }
 function userView(u) {
   return {
