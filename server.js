@@ -8,6 +8,9 @@ const crypto = require("crypto");
 const path = require("path");
 
 const app = express();
+// Render runs Express behind a reverse proxy; trust the single proxy hop
+// so express-rate-limit can read the client IP safely.
+app.set("trust proxy", 1);
 const PORT_VALUE = Number(process.env.PORT);
 const PORT = Number.isInteger(PORT_VALUE) && PORT_VALUE > 0 ? PORT_VALUE : 3000;
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
