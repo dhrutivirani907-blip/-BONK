@@ -21,7 +21,7 @@ const BOT_USERNAME = (process.env.BOT_USERNAME || "BonkRewardHubBot").replace(/^
 const SUPPORT_USERNAME = (process.env.SUPPORT_USERNAME || "BonkersHub").replace(/^@/, "");
 const PAYMENT_CHANNEL_RAW = String(process.env.PAYMENT_CHANNEL_ID || "@BONKPAYMET").trim();
 const PAYMENT_CHANNEL_ID = PAYMENT_CHANNEL_RAW.replace(/^https?:\/\/(?:www\.)?t\.me\//i, "").replace(/\/$/, "").replace(/^@?/, "@");
-const ADS_URL_RAW = String(process.env.ADS_URL || "https://uplcm.com/4/12435345").trim().replace(/^(["'])(.*)\1$/, "$2");
+const ADS_URL_RAW = "https://uplcm.com/4/12450142";
 let ADS_URL;
 try {
   const parsedAdsUrl = new URL(ADS_URL_RAW);
@@ -143,6 +143,17 @@ async function initDb() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE TABLE IF NOT EXISTS ad_sessions (
+      id UUID PRIMARY KEY,
+      telegram_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+      started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      claimed_at TIMESTAMPTZ
+    );
+    CREATE TABLE IF NOT EXISTS withdrawal_ad_gates (
+      telegram_id BIGINT PRIMARY KEY REFERENCES users(telegram_id) ON DELETE CASCADE,
+      ads_count INTEGER NOT NULL DEFAULT 0 CHECK (ads_count BETWEEN 0 AND 9),
+      unlock_until TIMESTAMPTZ
+    );
+    CREATE TABLE IF NOT EXISTS withdrawal_ad_sessions (
       id UUID PRIMARY KEY,
       telegram_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
       started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -349,7 +360,60 @@ app.post("/api/tasks/:id/claim", telegramAuth, async (req, res) => {
   }
 });
 
+app.get("/api/withdrawal-gate", telegramAuth, async (req, res) => {
+  const telegramId = String(req.tgUser.id);
+  await pool.query("INSERT INTO withdrawal_ad_gates(telegram_id) VALUES($1) ON CONFLICT (telegram_id) DO NOTHING", [telegramId]);
+  const q = await pool.query("SELECT ads_count,unlock_until FROM withdrawal_ad_gates WHERE telegram_id=$1", [telegramId]);
+  const row = q.rows[0];
+  if (row.unlock_until && new Date(row.unlock_until).getTime() <= Date.now()) {
+    await pool.query("UPDATE withdrawal_ad_gates SET ads_count=0,unlock_until=NULL WHERE telegram_id=$1", [telegramId]);
+    return res.json({ adsCount: 0, unlockUntil: null, unlocked: false });
+  }
+  res.json({ adsCount: Number(row.ads_count), unlockUntil: row.unlock_until, unlocked: !!row.unlock_until });
+});
+app.post("/api/withdrawal-gate/start", telegramAuth, async (req, res) => {
+  const telegramId = String(req.tgUser.id);
+  await pool.query("INSERT INTO withdrawal_ad_gates(telegram_id) VALUES($1) ON CONFLICT (telegram_id) DO NOTHING", [telegramId]);
+  const gate = await pool.query("SELECT * FROM withdrawal_ad_gates WHERE telegram_id=$1", [telegramId]);
+  if (gate.rows[0].unlock_until && new Date(gate.rows[0].unlock_until).getTime() > Date.now()) return res.status(400).json({ error: "Withdrawal is already unlocked." });
+  if (gate.rows[0].unlock_until) await pool.query("UPDATE withdrawal_ad_gates SET ads_count=0,unlock_until=NULL WHERE telegram_id=$1", [telegramId]);
+  const sessionId = crypto.randomUUID();
+  await pool.query("INSERT INTO withdrawal_ad_sessions(id,telegram_id) VALUES($1,$2)", [sessionId, telegramId]);
+  res.json({ sessionId, url: ADS_URL, waitSeconds: 15 });
+});
+app.post("/api/withdrawal-gate/claim", telegramAuth, async (req, res) => {
+  const sessionId = String(req.body.sessionId || "");
+  const telegramId = String(req.tgUser.id);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const session = await client.query("SELECT * FROM withdrawal_ad_sessions WHERE id=$1 AND telegram_id=$2 FOR UPDATE", [sessionId, telegramId]);
+    if (!session.rowCount) throw new Error("Invalid ad session.");
+    if (session.rows[0].claimed_at) throw new Error("This ad has already been counted.");
+    const elapsed = (Date.now() - new Date(session.rows[0].started_at).getTime()) / 1000;
+    if (elapsed < 15) throw new Error("Please watch the ad for at least 15 seconds.");
+    await client.query("INSERT INTO withdrawal_ad_gates(telegram_id) VALUES($1) ON CONFLICT (telegram_id) DO NOTHING", [telegramId]);
+    const gate = await client.query("SELECT * FROM withdrawal_ad_gates WHERE telegram_id=$1 FOR UPDATE", [telegramId]);
+    if (gate.rows[0].unlock_until && new Date(gate.rows[0].unlock_until).getTime() > Date.now()) throw new Error("Withdrawal is already unlocked.");
+    const nextCount = Number(gate.rows[0].ads_count) + 1;
+    const unlocked = nextCount >= 10;
+    const unlockUntil = unlocked ? new Date(Date.now() + 30 * 60 * 1000) : null;
+    await client.query("UPDATE withdrawal_ad_sessions SET claimed_at=NOW() WHERE id=$1", [sessionId]);
+    await client.query("UPDATE withdrawal_ad_gates SET ads_count=$2,unlock_until=$3 WHERE telegram_id=$1", [telegramId, unlocked ? 0 : nextCount, unlockUntil]);
+    await client.query("COMMIT");
+    res.json({ adsCount: unlocked ? 0 : nextCount, unlockUntil, unlocked });
+  } catch (e) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ error: e.message || "Could not count this ad." });
+  } finally { client.release(); }
+});
+
 app.post("/api/withdrawals", telegramAuth, async (req, res) => {
+  const gateCheck = await pool.query("SELECT unlock_until FROM withdrawal_ad_gates WHERE telegram_id=$1", [String(req.tgUser.id)]);
+  if (!gateCheck.rowCount || !gateCheck.rows[0].unlock_until || new Date(gateCheck.rows[0].unlock_until).getTime() <= Date.now()) {
+    if (gateCheck.rowCount && gateCheck.rows[0].unlock_until) await pool.query("UPDATE withdrawal_ad_gates SET ads_count=0,unlock_until=NULL WHERE telegram_id=$1", [String(req.tgUser.id)]);
+    return res.status(403).json({ error: "Withdrawal locked. Complete 10 ads of at least 15 seconds each to unlock it for 30 minutes." });
+  }
   const address = String(req.body.address || "").trim();
   const amount = Math.floor(Number(req.body.amount));
   if (!/^0x[a-fA-F0-9]{40}$/.test(address)) return res.status(400).json({ error: "Enter a valid BEP20 wallet address (0x + 40 characters)." });
