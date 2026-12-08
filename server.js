@@ -32,7 +32,7 @@ try {
 }
 const WEBAPP_URL = process.env.WEBAPP_URL || "";
 const BONK_CONTRACT = process.env.BONK_CONTRACT || "";
-const AD_WAIT_SECONDS = 10;
+const AD_WAIT_SECONDS = Math.max(15, Number(process.env.AD_WAIT_SECONDS || 15));
 const pool = new Pool({
   connectionString: DATABASE_URL,
   ssl: process.env.PGSSLMODE === "disable" ? false : { rejectUnauthorized: false }
